@@ -1,0 +1,2247 @@
+# Atlas Rover — Raspberry Pi Zero 2 W + Pixhawk 6C Pro + Camera Person Detection
+
+## Complete Setup Guide
+
+This guide documents the working companion-computer setup built for the **Atlas Rover**.
+
+The project connects a:
+
+* Raspberry Pi Zero 2 W
+* Pixhawk 6C Pro running ArduRover
+* OV5647 CSI camera
+* MAVLink
+* MAVLink Anywhere / mavlink-router
+* Python
+* PyMAVLink
+* Picamera2
+* OpenCV
+* HOG person detection
+
+The final working test demonstrated:
+
+**Camera → Raspberry Pi → OpenCV/HOG person detection → MAVLink → Pixhawk → HOLD → rover motors stop**
+
+The Raspberry Pi also successfully received live Pixhawk information including GPS, attitude, heading, speed, battery status, servo outputs, mission status and other MAVLink telemetry.
+
+---
+
+# 1. Hardware Used
+
+For this project:
+
+* Raspberry Pi Zero 2 W
+* microSD card with Raspberry Pi OS
+* Pixhawk 6C Pro
+* ArduRover
+* Raspberry Pi-compatible OV5647 CSI camera
+* Pixhawk TELEM3 cable
+* Regulated rover 5 V power source for Raspberry Pi
+* Windows laptop
+* Mission Planner
+* Rover motor controller and drivetrain
+
+Optional devices used later:
+
+* Lights on Pixhawk Servo Output 5
+* Horn on Pixhawk Servo Output 7
+
+The Raspberry Pi Zero 2 W has 512 MB RAM, a 40-pin GPIO header, Wi-Fi and a CSI camera connector.
+
+---
+
+# 2. System Architecture
+
+The basic system looks like this:
+
+```text
+                      CAMERA
+                        │
+                        ▼
+                Raspberry Pi Zero 2 W
+                        │
+                 OpenCV / Python
+                 HOG Detection
+                        │
+                     MAVLink
+                        │
+                        ▼
+                  Pixhawk 6C Pro
+                        │
+                    ArduRover
+                        │
+               Motors / Steering
+```
+
+The Pixhawk continues to be responsible for actual vehicle control.
+
+The Raspberry Pi acts as the companion computer.
+
+The Pi can:
+
+* read vehicle telemetry
+* process camera images
+* detect a person
+* make higher-level decisions
+* send MAVLink commands to the Pixhawk
+
+---
+
+# 3. Raspberry Pi to Pixhawk Wiring
+
+We used **Pixhawk TELEM3**.
+
+## Pixhawk TELEM3 pinout used
+
+```text
+TELEM3 PIN 1 = +5V       NOT USED FOR PI POWER
+TELEM3 PIN 2 = TX
+TELEM3 PIN 3 = RX
+TELEM3 PIN 6 = GND
+```
+
+Only three TELEM3 signals were needed:
+
+```text
+TX
+RX
+GND
+```
+
+Holybro documents TELEM3 pin 2 as USART2 TX, pin 3 as USART2 RX and pin 6 as GND. Pin 1 is +5 V. Pins 4 and 5 should not be used for this connection; on some Pixhawk 6C hardware revisions they may be associated with I2C.
+
+---
+
+# 4. Raspberry Pi GPIO Pins
+
+We used:
+
+```text
+Physical Pin 4  = +5V power to Raspberry Pi
+Physical Pin 6  = GND
+Physical Pin 8  = GPIO14 / TX
+Physical Pin 10 = GPIO15 / RX
+```
+
+Pin 2 could also be used instead of Pin 4 for +5 V because both are connected to the Pi's 5 V rail.
+
+---
+
+# 5. Exact Serial Wiring
+
+TX and RX must cross.
+
+```text
+PIXHAWK TELEM3                  RASPBERRY PI ZERO 2 W
+
+Pin 2 TX  --------------------> Physical Pin 10 RX
+
+Pin 3 RX  <-------------------- Physical Pin 8 TX
+
+Pin 6 GND --------------------> Physical Pin 6 GND
+```
+
+In other words:
+
+```text
+Pixhawk TX → Raspberry Pi RX
+Pixhawk RX ← Raspberry Pi TX
+Pixhawk GND ↔ Raspberry Pi GND
+```
+
+---
+
+# 6. Powering the Raspberry Pi From the Rover
+
+The Raspberry Pi was powered from a **separate regulated 5 V rover supply**.
+
+```text
+ROVER REGULATED 5V
+
++5V --------------------------> Pi Physical Pin 4
+
+GND --------------------------> Pi Physical Pin 6
+```
+
+The Pixhawk TELEM3 +5 V wire was **not** used to power the Raspberry Pi.
+
+The Raspberry Pi, power supply and Pixhawk must share a common ground reference.
+
+Recommended layout:
+
+```text
+ROVER 5V REGULATOR
+      │
+      ├──── +5V ───────────────> Pi Pin 4
+      │
+      └──── GND ───────┬───────> Pi Pin 6
+                       │
+                       └────────> common system ground
+
+
+PIXHAWK TELEM3
+
+TX ────────────────────────────> Pi RX Pin 10
+
+RX <──────────────────────────── Pi TX Pin 8
+
+GND ───────────────────────────> Pi GND
+```
+
+**Important:** Verify that the rover power source really is a clean regulated 5 V supply before feeding the Raspberry Pi through its GPIO 5 V rail.
+
+---
+
+# 7. Enable the Raspberry Pi UART
+
+On Raspberry Pi OS:
+
+```bash
+sudo raspi-config
+```
+
+Navigate to:
+
+```text
+Interface Options
+    ↓
+Serial Port
+```
+
+Configure it so:
+
+```text
+Login shell over serial = NO
+Serial hardware = YES
+```
+
+Then reboot:
+
+```bash
+sudo reboot
+```
+
+Raspberry Pi's documentation recommends disabling the serial login console while enabling the serial-port hardware when GPIO UART is being used by another device.
+
+---
+
+# 8. Verify the Pi Serial Port
+
+After reboot:
+
+```bash
+ls -l /dev/serial0
+```
+
+Our Pi returned:
+
+```text
+/dev/serial0 -> ttyS0
+```
+
+The exact underlying UART may vary, but `/dev/serial0` is the interface used throughout this project.
+
+---
+
+# 9. Configure TELEM3 in Mission Planner
+
+Connect Mission Planner to the Pixhawk.
+
+Go to:
+
+```text
+CONFIG
+    ↓
+Full Parameter Tree
+```
+
+TELEM3 maps to **SERIAL5** on this Pixhawk configuration.
+
+Set:
+
+```text
+SERIAL5_PROTOCOL = 2
+SERIAL5_BAUD     = 57
+```
+
+Meaning:
+
+```text
+Protocol 2 = MAVLink2
+Baud 57    = 57600 baud
+```
+
+ArduPilot documents `SERIALx_PROTOCOL = 2` for MAVLink2 telemetry.
+
+Write the parameters.
+
+Then reboot the Pixhawk.
+
+---
+
+# 10. Install MAVLink Anywhere / mavlink-router
+
+The setup used **MAVLink Anywhere**, which configures mavlink-router on the Raspberry Pi.
+
+Installation:
+
+```bash
+cd ~
+git clone https://github.com/alireza787b/mavlink-anywhere.git
+cd mavlink-anywhere
+sudo ./install_mavlink_router.sh
+sudo ./configure_mavlink_router.sh
+```
+
+Follow the prompts.
+
+If it asks for the Pixhawk serial device, use:
+
+```text
+/dev/serial0
+```
+
+For baud rate use:
+
+```text
+57600
+```
+
+If Raspberry Pi serial configuration causes a reboot during setup, reboot and run the configuration command again.
+
+The project's documented commands support setting `/dev/serial0` at 57600 directly.
+
+You can also explicitly configure the UART input with:
+
+```bash
+sudo mla input uart /dev/serial0 57600
+```
+
+---
+
+# 11. Create the Local MAVLink Endpoint Used by Python
+
+Our working configuration contained this local endpoint:
+
+```text
+local_mavlink    UDP    127.0.0.1:12550
+```
+
+If it does not already exist:
+
+```bash
+sudo mla endpoint add local_mavlink 127.0.0.1 12550
+```
+
+Check everything with:
+
+```bash
+mla status
+```
+
+Our working status looked like:
+
+```text
+MAVLink router: running
+
+uart           enabled UART input  /dev/serial0 @ 57600
+gcs_listen     enabled UDP server  0.0.0.0:14550
+mavsdk         enabled UDP normal  127.0.0.1:14540
+mavlink2rest   enabled UDP normal  127.0.0.1:14569
+local_mavlink  enabled UDP normal  127.0.0.1:12550
+```
+
+MAVLink Anywhere uses mavlink-router to route MAVLink between serial and network endpoints.
+
+---
+
+# 12. First Physical Connection Test
+
+Before worrying about Python, we tested whether the Pixhawk was actually sending bytes into the Pi.
+
+First stop mavlink-router so it releases the UART:
+
+```bash
+sudo systemctl stop mavlink-router
+```
+
+Configure the port:
+
+```bash
+sudo stty -F /dev/serial0 57600 raw -echo
+```
+
+Then read it:
+
+```bash
+timeout 10 cat /dev/serial0 | hexdump -C
+```
+
+Our screen immediately filled with binary data.
+
+We also saw repeated values beginning with:
+
+```text
+fd
+```
+
+which is consistent with MAVLink2 traffic.
+
+This proved:
+
+```text
+Pixhawk TX
+    ↓
+TELEM3
+    ↓
+Raspberry Pi RX
+    ↓
+serial data received
+```
+
+Restart the router afterward:
+
+```bash
+sudo systemctl start mavlink-router
+```
+
+Check:
+
+```bash
+mla status
+```
+
+---
+
+# 13. Python Installation Issue We Encountered
+
+We initially tried:
+
+```bash
+python3 -m pip install pymavlink
+```
+
+Raspberry Pi OS returned:
+
+```text
+error: externally-managed-environment
+```
+
+This is normal on current Debian-based Raspberry Pi OS installations.
+
+Instead of forcing packages into the system Python, we created a Python virtual environment.
+
+---
+
+# 14. Install OpenCV, Picamera2 and Python Virtual Environment
+
+Install the Raspberry Pi packages:
+
+```bash
+sudo apt update
+sudo apt install -y python3-venv python3-opencv python3-picamera2
+```
+
+Create the environment:
+
+```bash
+python3 -m venv --system-site-packages ~/roverenv
+```
+
+Activate it:
+
+```bash
+source ~/roverenv/bin/activate
+```
+
+The prompt should now start with:
+
+```text
+(roverenv)
+```
+
+Install PyMAVLink:
+
+```bash
+pip install pymavlink
+```
+
+We use `--system-site-packages` so the virtual environment can use the Raspberry Pi OS installations of Picamera2 and OpenCV.
+
+---
+
+# 15. Normal Python Environment Startup
+
+Every time a new terminal is opened:
+
+```bash
+source ~/roverenv/bin/activate
+```
+
+If the prompt already shows:
+
+```text
+(roverenv)
+```
+
+you do not need to activate it again.
+
+---
+
+# 16. Test MAVLink From Python
+
+With mavlink-router running:
+
+```bash
+python - <<'PY'
+from pymavlink import mavutil
+
+m = mavutil.mavlink_connection('udp:127.0.0.1:12550')
+
+print("Waiting for heartbeat...")
+
+m.wait_heartbeat()
+
+print("Heartbeat received!")
+print("System ID:", m.target_system)
+print("Component ID:", m.target_component)
+
+for i in range(10):
+    msg = m.recv_match(blocking=True, timeout=5)
+
+    if msg:
+        print(msg)
+PY
+```
+
+Our Pi returned:
+
+```text
+Heartbeat received!
+System ID: 1
+```
+
+It then decoded live messages including:
+
+```text
+AHRS
+AHRS2
+ATTITUDE
+GLOBAL_POSITION_INT
+VFR_HUD
+SYS_STATUS
+POWER_STATUS
+MISSION_CURRENT
+SERVO_OUTPUT_RAW
+```
+
+At this point the complete telemetry path was confirmed:
+
+```text
+Pixhawk
+  ↓
+TELEM3
+  ↓
+Pi UART
+  ↓
+mavlink-router
+  ↓
+UDP 127.0.0.1:12550
+  ↓
+PyMAVLink
+```
+
+---
+
+# 17. Test Raspberry Pi → Pixhawk Commands
+
+Receiving telemetry was only half of the project.
+
+We also confirmed that the Raspberry Pi could command the Pixhawk.
+
+We tested sending **HOLD**.
+
+Run:
+
+```bash
+python - <<'PY'
+from pymavlink import mavutil
+
+mav = mavutil.mavlink_connection("udp:127.0.0.1:12550")
+
+print("Waiting for Pixhawk...")
+
+mav.wait_heartbeat()
+
+print("Pixhawk connected.")
+
+modes = mav.mode_mapping()
+
+print("Available modes:", modes)
+
+hold_id = modes["HOLD"]
+
+print("Sending HOLD command...")
+
+mav.set_mode(hold_id)
+
+while True:
+
+    msg = mav.recv_match(
+        type="HEARTBEAT",
+        blocking=True,
+        timeout=2
+    )
+
+    if msg:
+
+        mode = mavutil.mode_string_v10(msg)
+
+        print("Current mode:", mode)
+
+        if mode == "HOLD":
+
+            print("SUCCESS - PIXHAWK IS NOW IN HOLD")
+
+            break
+PY
+```
+
+Mission Planner changed to:
+
+```text
+HOLD
+```
+
+This proved communication worked in both directions:
+
+```text
+Pixhawk → Raspberry Pi ✅
+
+Raspberry Pi → Pixhawk ✅
+```
+
+---
+
+# 18. Check the Raspberry Pi Camera
+
+The CSI camera was then connected to the Pi Zero 2 W.
+
+Check camera detection:
+
+```bash
+rpicam-hello --list-cameras
+```
+
+Our Raspberry Pi detected:
+
+```text
+ov5647
+```
+
+with modes including:
+
+```text
+640x480
+1296x972
+1920x1080
+2592x1944
+```
+
+The Pi Zero family includes a CSI camera connector, and Raspberry Pi OS uses the current `rpicam-*` camera utilities.
+
+---
+
+# 19. Take a Still Picture
+
+Test:
+
+```bash
+rpicam-still -o test.jpg
+```
+
+This creates:
+
+```text
+~/test.jpg
+```
+
+---
+
+# 20. Test Camera Streaming to a Laptop
+
+First determine the Raspberry Pi IP:
+
+```bash
+hostname -I
+```
+
+Our Pi was:
+
+```text
+192.168.1.28
+```
+
+The IP address will probably be different on another network.
+
+The raw H.264 VLC stream initially caused problems, so the working solution used MPEG-TS.
+
+Run on the Raspberry Pi:
+
+```bash
+rpicam-vid -t 0 \
+--width 1280 \
+--height 720 \
+--framerate 30 \
+--codec libav \
+--libav-format mpegts \
+--inline \
+--listen \
+-o tcp://0.0.0.0:8554
+```
+
+On the Windows laptop open VLC.
+
+Choose:
+
+```text
+Media
+→ Open Network Stream
+```
+
+Enter:
+
+```text
+tcp://PI_IP_ADDRESS:8554
+```
+
+For our specific test:
+
+```text
+tcp://192.168.1.28:8554
+```
+
+This produced a working live camera stream.
+
+---
+
+# 21. Verify Camera Port From Windows
+
+If VLC cannot connect, test from Windows PowerShell:
+
+```powershell
+Test-NetConnection PI_IP_ADDRESS -Port 8554
+```
+
+Example:
+
+```powershell
+Test-NetConnection 192.168.1.28 -Port 8554
+```
+
+Our result:
+
+```text
+TcpTestSucceeded : True
+```
+
+That proved the laptop could reach the camera stream port.
+
+---
+
+# 22. Picamera2 + MAVLink Test
+
+The next step was combining the camera and Pixhawk telemetry in a single Python program.
+
+We initially used `cv2.imshow()` through the Raspberry Pi browser remote shell.
+
+That caused:
+
+```text
+qt.qpa.xcb: could not connect to display
+```
+
+because a remote shell does not automatically provide a graphical display.
+
+The solution was to open a terminal **inside Raspberry Pi screen sharing / desktop** and run the graphical script from there.
+
+---
+
+# 23. Open the Python Program
+
+Our Python file is:
+
+```text
+/home/admin/camera_mavlink_test.py
+```
+
+Open it with:
+
+```bash
+nano ~/camera_mavlink_test.py
+```
+
+Nano commands:
+
+```text
+Ctrl+K = delete/cut line
+Ctrl+O = save
+Enter  = confirm filename
+Ctrl+X = exit
+```
+
+---
+
+# 24. Run the Program
+
+Activate the environment:
+
+```bash
+source ~/roverenv/bin/activate
+```
+
+Run:
+
+```bash
+python ~/camera_mavlink_test.py
+```
+
+---
+
+# 25. OpenCV HOG Person Detection
+
+For the first person-detection system we deliberately used OpenCV's built-in **HOG person detector**.
+
+HOG stands for:
+
+**Histogram of Oriented Gradients**
+
+The detector is initialized with:
+
+```python
+hog = cv2.HOGDescriptor()
+
+hog.setSVMDetector(
+    cv2.HOGDescriptor_getDefaultPeopleDetector()
+)
+```
+
+This is a lightweight older computer-vision method and is appropriate for proving the concept on a Raspberry Pi Zero 2 W.
+
+It is **not** as accurate as a modern neural-network detector.
+
+False positives can occur.
+
+For example, objects in a room can sometimes resemble the edge/shape patterns expected by HOG.
+
+---
+
+# 26. VERIFIED WORKING SCRIPT
+
+The following is the important baseline script.
+
+This is the version of the project that demonstrated:
+
+```text
+Camera starts
+↓
+Pixhawk connects
+↓
+HOG searches for a person
+↓
+Person is confirmed
+↓
+Pi sends HOLD
+↓
+Pixhawk changes to HOLD
+↓
+Rover motors stop
+```
+
+Save this as:
+
+```text
+camera_mavlink_test.py
+```
+
+```python
+from picamera2 import Picamera2
+from pymavlink import mavutil
+import cv2
+import time
+
+
+# -------------------------------------------------
+# CONNECT TO PIXHAWK
+# -------------------------------------------------
+
+print("Connecting to Pixhawk...")
+
+mav = mavutil.mavlink_connection(
+    "udp:127.0.0.1:12550"
+)
+
+mav.wait_heartbeat()
+
+print("Pixhawk connected")
+
+
+# -------------------------------------------------
+# ARDUROVER HOLD MODE
+# -------------------------------------------------
+
+HOLD_MODE = 4
+
+print("HOLD mode configured as Rover mode 4")
+
+
+# -------------------------------------------------
+# CAMERA
+# -------------------------------------------------
+
+picam2 = Picamera2()
+
+config = picam2.create_preview_configuration(
+    main={
+        "size": (640, 480),
+        "format": "RGB888"
+    }
+)
+
+picam2.configure(config)
+
+picam2.start()
+
+print("Camera started")
+
+
+# -------------------------------------------------
+# HOG PERSON DETECTOR
+# -------------------------------------------------
+
+hog = cv2.HOGDescriptor()
+
+hog.setSVMDetector(
+    cv2.HOGDescriptor_getDefaultPeopleDetector()
+)
+
+
+person_start = None
+
+hold_sent = False
+
+
+print("Waiting for person detection...")
+
+
+# -------------------------------------------------
+# MAIN LOOP
+# -------------------------------------------------
+
+while True:
+
+    frame = picam2.capture_array()
+
+
+    # Detect people
+    boxes, weights = hog.detectMultiScale(
+        frame,
+        winStride=(8, 8),
+        padding=(8, 8),
+        scale=1.05
+    )
+
+
+    person_found = len(boxes) > 0
+
+
+    # -------------------------------------------------
+    # DRAW PERSON BOXES
+    # -------------------------------------------------
+
+    for (x, y, w, h), confidence in zip(
+        boxes,
+        weights
+    ):
+
+        cv2.rectangle(
+            frame,
+            (x, y),
+            (x + w, y + h),
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            frame,
+            "PERSON",
+            (x, max(y - 10, 20)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+
+    # -------------------------------------------------
+    # PERSON CONFIRMATION
+    # -------------------------------------------------
+
+    if person_found:
+
+        if person_start is None:
+
+            person_start = time.time()
+
+            print(
+                "Person detected... confirming"
+            )
+
+
+        # Person must remain detected for one second
+        if (
+            time.time() - person_start >= 1.0
+            and not hold_sent
+        ):
+
+            print(
+                ">>> PERSON CONFIRMED <<<"
+            )
+
+            print(
+                ">>> SENDING HOLD TO PIXHAWK <<<"
+            )
+
+            mav.set_mode(HOLD_MODE)
+
+            hold_sent = True
+
+
+    else:
+
+        person_start = None
+
+
+    # -------------------------------------------------
+    # SCREEN TEXT
+    # -------------------------------------------------
+
+    cv2.putText(
+        frame,
+        "Atlas Rover AI",
+        (15, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2
+    )
+
+
+    if hold_sent:
+
+        cv2.putText(
+            frame,
+            "ROVER STOPPED - HOLD",
+            (40, 450),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 0, 255),
+            2
+        )
+
+
+    # -------------------------------------------------
+    # CAMERA WINDOW
+    # -------------------------------------------------
+
+    cv2.imshow(
+        "Atlas Rover AI Camera",
+        frame
+    )
+
+
+    # Press Q to exit
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+
+        break
+
+
+# -------------------------------------------------
+# CLEANUP
+# -------------------------------------------------
+
+picam2.stop()
+
+cv2.destroyAllWindows()
+```
+
+---
+
+# 27. Testing Person Detection Safely
+
+The first tests were performed with the rover's **wheels off the ground**.
+
+Recommended test:
+
+1. Turn the RC transmitter on.
+2. Make sure Mission Planner does not show FAILSAFE.
+3. Start in MANUAL.
+4. Start the Python program.
+5. Arm the rover.
+6. Apply a small amount of throttle.
+7. Allow the wheels to spin.
+8. Stay outside the camera view.
+9. Walk into the camera view.
+10. Remain visible for approximately one second.
+
+The terminal should display:
+
+```text
+Person detected... confirming
+
+>>> PERSON CONFIRMED <<<
+
+>>> SENDING HOLD TO PIXHAWK <<<
+```
+
+Mission Planner should change:
+
+```text
+MANUAL
+   ↓
+HOLD
+```
+
+The wheels should stop.
+
+This exact test worked.
+
+---
+
+# 28. Why the First Script Only Stops Once
+
+The script contains:
+
+```python
+hold_sent = False
+```
+
+After detecting a person:
+
+```python
+hold_sent = True
+```
+
+Therefore it only sends HOLD **once during that program run**.
+
+To repeat the test:
+
+```text
+Ctrl+C
+```
+
+Then restart:
+
+```bash
+python ~/camera_mavlink_test.py
+```
+
+This resets:
+
+```python
+hold_sent = False
+```
+
+---
+
+# 29. Person Detection Distance
+
+HOG works best when it can see a substantial portion of the person's body.
+
+If standing extremely close to the camera, detection may fail because the camera may only see:
+
+```text
+face
+chest
+shoulders
+```
+
+rather than the body shape expected by the HOG detector.
+
+For testing, stand several feet away so the camera can see most of the body.
+
+---
+
+# 30. HOG False Positives
+
+HOG is not a modern AI vision model.
+
+It can occasionally classify objects such as:
+
+* furniture
+* computers
+* lamps
+* unusual shapes
+* room objects
+
+as people.
+
+The detector is looking for gradient and body-like patterns rather than truly understanding the scene.
+
+---
+
+# 31. Optional HOG Accuracy Adjustment
+
+To make HOG less sensitive to false positives, try:
+
+```python
+boxes, weights = hog.detectMultiScale(
+    frame,
+    hitThreshold=0.8,
+    winStride=(8, 8),
+    padding=(8, 8),
+    scale=1.05,
+    finalThreshold=2
+)
+```
+
+Possible starting points:
+
+```text
+hitThreshold 0.5 = sensitive
+hitThreshold 0.8 = stricter
+hitThreshold 1.0 = more strict
+hitThreshold 1.5 = very strict
+```
+
+Increasing the threshold can reduce false detections but can also cause real people to be missed.
+
+Always test changes before using them on a moving rover.
+
+---
+
+# 32. Horn and Lights Configuration
+
+The Atlas Rover currently has:
+
+```text
+SERVO5 = lights
+SERVO7 = horn
+```
+
+Both were configured as:
+
+```text
+RC Passthrough
+```
+
+The PWM values measured in Mission Planner were:
+
+## Lights
+
+```text
+SERVO 5
+
+1000 = OFF
+2000 = ON
+```
+
+## Horn
+
+```text
+SERVO 7
+
+1000 = OFF
+2000 = ON
+```
+
+---
+
+# 33. Extended Horn + Lights + Stop Script
+
+**Status:** This is the extended version built after the basic person-to-HOLD system was proven. Bench-test it carefully before driving the rover on the ground.
+
+Desired behavior:
+
+```text
+PERSON DETECTED
+       ↓
+PIXHAWK HOLD
+       ↓
+LIGHTS ON
+       ↓
+HORN ON
+       ↓
+1 second
+       ↓
+HORN OFF
+       ↓
+Remain stopped for at least 5 seconds
+       ↓
+If person still present:
+       remain stopped
+       ↓
+If person clear:
+       lights off
+       ↓
+return to previous mode
+```
+
+```python
+from picamera2 import Picamera2
+from pymavlink import mavutil
+import cv2
+import time
+
+
+# -------------------------------------------------
+# SETTINGS
+# -------------------------------------------------
+
+HOLD_MODE = 4
+
+LIGHT_SERVO = 5
+HORN_SERVO = 7
+
+SERVO_OFF = 1000
+SERVO_ON = 2000
+
+HORN_TIME = 1.0
+MIN_HOLD_TIME = 5.0
+
+PERSON_CONFIRM_TIME = 1.0
+
+
+# -------------------------------------------------
+# CONNECT TO PIXHAWK
+# -------------------------------------------------
+
+print("Connecting to Pixhawk...")
+
+mav = mavutil.mavlink_connection(
+    "udp:127.0.0.1:12550"
+)
+
+mav.wait_heartbeat()
+
+print("Pixhawk connected")
+
+
+# -------------------------------------------------
+# MAVLINK FUNCTIONS
+# -------------------------------------------------
+
+def set_servo(servo_number, pwm):
+
+    mav.mav.command_long_send(
+        mav.target_system,
+        mav.target_component,
+        mavutil.mavlink.MAV_CMD_DO_SET_SERVO,
+        0,
+        servo_number,
+        pwm,
+        0,
+        0,
+        0,
+        0,
+        0
+    )
+
+
+def set_mode(mode_number):
+
+    mav.set_mode(mode_number)
+
+
+def get_current_mode():
+
+    msg = mav.recv_match(
+        type="HEARTBEAT",
+        blocking=True,
+        timeout=2
+    )
+
+    if msg:
+
+        return msg.custom_mode
+
+    return None
+
+
+# Start with accessories OFF
+
+set_servo(
+    HORN_SERVO,
+    SERVO_OFF
+)
+
+set_servo(
+    LIGHT_SERVO,
+    SERVO_OFF
+)
+
+
+# -------------------------------------------------
+# CAMERA
+# -------------------------------------------------
+
+picam2 = Picamera2()
+
+config = picam2.create_preview_configuration(
+    main={
+        "size": (640, 480),
+        "format": "RGB888"
+    }
+)
+
+picam2.configure(config)
+
+picam2.start()
+
+print("Camera started")
+
+
+# -------------------------------------------------
+# HOG PERSON DETECTOR
+# -------------------------------------------------
+
+hog = cv2.HOGDescriptor()
+
+hog.setSVMDetector(
+    cv2.HOGDescriptor_getDefaultPeopleDetector()
+)
+
+
+person_start = None
+
+event_active = False
+
+hold_start = None
+
+previous_mode = None
+
+horn_active = False
+
+horn_start = None
+
+
+print("Waiting for person detection...")
+
+
+# -------------------------------------------------
+# MAIN LOOP
+# -------------------------------------------------
+
+while True:
+
+    frame = picam2.capture_array()
+
+
+    boxes, weights = hog.detectMultiScale(
+        frame,
+        winStride=(8, 8),
+        padding=(8, 8),
+        scale=1.05
+    )
+
+
+    person_found = len(boxes) > 0
+
+
+    # -------------------------------------------------
+    # DRAW DETECTION BOXES
+    # -------------------------------------------------
+
+    for (x, y, w, h), confidence in zip(
+        boxes,
+        weights
+    ):
+
+        cv2.rectangle(
+            frame,
+            (x, y),
+            (x + w, y + h),
+            (0, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            frame,
+            "PERSON",
+            (x, max(y - 10, 20)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+
+    # -------------------------------------------------
+    # CONFIRM PERSON
+    # -------------------------------------------------
+
+    if person_found and not event_active:
+
+        if person_start is None:
+
+            person_start = time.time()
+
+            print(
+                "Person detected... confirming"
+            )
+
+
+        if (
+            time.time() - person_start
+            >= PERSON_CONFIRM_TIME
+        ):
+
+            print(
+                ">>> PERSON CONFIRMED <<<"
+            )
+
+
+            # Save current mode
+
+            previous_mode = get_current_mode()
+
+            print(
+                "Previous mode:",
+                previous_mode
+            )
+
+
+            # Stop rover
+
+            print(
+                ">>> SENDING HOLD <<<"
+            )
+
+            set_mode(
+                HOLD_MODE
+            )
+
+
+            # Lights ON
+
+            print(
+                ">>> LIGHTS ON <<<"
+            )
+
+            set_servo(
+                LIGHT_SERVO,
+                SERVO_ON
+            )
+
+
+            # Horn ON
+
+            print(
+                ">>> HORN ON <<<"
+            )
+
+            set_servo(
+                HORN_SERVO,
+                SERVO_ON
+            )
+
+
+            horn_active = True
+
+            horn_start = time.time()
+
+            hold_start = time.time()
+
+            event_active = True
+
+
+    elif (
+        not person_found
+        and not event_active
+    ):
+
+        person_start = None
+
+
+    # -------------------------------------------------
+    # HORN OFF AFTER ONE SECOND
+    # -------------------------------------------------
+
+    if horn_active:
+
+        if (
+            time.time() - horn_start
+            >= HORN_TIME
+        ):
+
+            print(
+                ">>> HORN OFF <<<"
+            )
+
+            set_servo(
+                HORN_SERVO,
+                SERVO_OFF
+            )
+
+            horn_active = False
+
+
+    # -------------------------------------------------
+    # HOLD LOGIC
+    # -------------------------------------------------
+
+    if event_active:
+
+        elapsed = (
+            time.time()
+            - hold_start
+        )
+
+
+        cv2.putText(
+            frame,
+            "ROVER STOPPED",
+            (50, 440),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 0, 255),
+            2
+        )
+
+
+        # Minimum five-second stop
+
+        if elapsed >= MIN_HOLD_TIME:
+
+            if person_found:
+
+                cv2.putText(
+                    frame,
+                    "PERSON STILL PRESENT",
+                    (40, 470),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 0, 255),
+                    2
+                )
+
+
+            else:
+
+                print(
+                    ">>> PERSON CLEAR <<<"
+                )
+
+
+                # Lights OFF
+
+                print(
+                    ">>> LIGHTS OFF <<<"
+                )
+
+                set_servo(
+                    LIGHT_SERVO,
+                    SERVO_OFF
+                )
+
+
+                # Restore previous mode
+
+                if previous_mode is not None:
+
+                    print(
+                        ">>> RESUMING PREVIOUS MODE:",
+                        previous_mode,
+                        "<<<"
+                    )
+
+                    set_mode(
+                        previous_mode
+                    )
+
+
+                # Re-arm detection system
+
+                event_active = False
+
+                person_start = None
+
+                previous_mode = None
+
+
+                print(
+                    "System re-armed for next person"
+                )
+
+
+    # -------------------------------------------------
+    # SCREEN DISPLAY
+    # -------------------------------------------------
+
+    cv2.putText(
+        frame,
+        "Atlas Rover AI",
+        (15, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2
+    )
+
+
+    cv2.imshow(
+        "Atlas Rover AI Camera",
+        frame
+    )
+
+
+    # Q exits
+
+    if (
+        cv2.waitKey(1)
+        & 0xFF
+        == ord("q")
+    ):
+
+        break
+
+
+# -------------------------------------------------
+# CLEANUP
+# -------------------------------------------------
+
+set_servo(
+    HORN_SERVO,
+    SERVO_OFF
+)
+
+set_servo(
+    LIGHT_SERVO,
+    SERVO_OFF
+)
+
+picam2.stop()
+
+cv2.destroyAllWindows()
+```
+
+---
+
+# 34. Important Manual-Mode Warning
+
+If the rover was originally in MANUAL and the program later restores MANUAL, the Pixhawk will once again obey the transmitter's current throttle position.
+
+For example:
+
+```text
+Throttle stick still forward
+        +
+program returns to MANUAL
+        =
+motors may immediately begin driving again
+```
+
+Keep this in mind during testing.
+
+---
+
+# 35. AUTO / Waypoint Missions
+
+The same concept can eventually work during an AUTO waypoint mission.
+
+Conceptually:
+
+```text
+AUTO mission
+    ↓
+person detected
+    ↓
+HOLD
+    ↓
+horn + lights
+    ↓
+wait
+    ↓
+person clears
+    ↓
+resume AUTO
+    ↓
+continue mission
+```
+
+For production use, mission pause/resume handling should be tested separately rather than assuming every AUTO mission will resume exactly as desired.
+
+---
+
+# 36. FailSafe Encountered During Testing
+
+During one test Mission Planner displayed:
+
+```text
+DISARMED
+FAILSAFE
+```
+
+The cause was simply that the RC transmitter was turned off.
+
+Turning the transmitter back on restored the RC signal and cleared the failsafe.
+
+Always verify Mission Planner does **not** show an unexpected failsafe before testing movement.
+
+---
+
+# 37. If Camera GUI Does Not Open
+
+If you run:
+
+```bash
+python ~/camera_mavlink_test.py
+```
+
+through a browser remote shell and receive:
+
+```text
+qt.qpa.xcb: could not connect to display
+```
+
+the camera itself may still be working.
+
+The issue is that OpenCV's:
+
+```python
+cv2.imshow()
+```
+
+requires access to a graphical desktop.
+
+Use Raspberry Pi screen sharing and open a terminal **inside the Raspberry Pi desktop**, then run:
+
+```bash
+source ~/roverenv/bin/activate
+python ~/camera_mavlink_test.py
+```
+
+---
+
+# 38. Common Python Errors
+
+## `mavproxy.py: command not found`
+
+We did not need MAVProxy for this setup.
+
+We used:
+
+```text
+MAVLink Anywhere
++
+mavlink-router
++
+PyMAVLink
+```
+
+---
+
+## `externally-managed-environment`
+
+Do not force pip into system Python.
+
+Use:
+
+```bash
+python3 -m venv --system-site-packages ~/roverenv
+source ~/roverenv/bin/activate
+pip install pymavlink
+```
+
+---
+
+## `IndentationError`
+
+Python is strict about indentation.
+
+If editing code manually causes indentation problems, replace the entire file with a clean copy rather than trying to fix random spaces.
+
+---
+
+## `SyntaxError` on line 1
+
+During one edit, an accidental:
+
+```text
+<
+```
+
+was placed at the beginning of the Python file.
+
+The first line should begin with valid Python, for example:
+
+```python
+from picamera2 import Picamera2
+```
+
+---
+
+# 39. Normal Startup Procedure
+
+Once everything is installed, the daily startup procedure is very short.
+
+Power the rover.
+
+Make sure:
+
+```text
+Pixhawk ON
+Raspberry Pi ON
+camera connected
+TELEM3 connected
+RC transmitter ON
+```
+
+Connect to the Raspberry Pi.
+
+Then:
+
+```bash
+source ~/roverenv/bin/activate
+```
+
+Run:
+
+```bash
+python ~/camera_mavlink_test.py
+```
+
+That's it.
+
+---
+
+# 40. Useful Diagnostic Commands
+
+Check serial device:
+
+```bash
+ls -l /dev/serial0
+```
+
+Check Raspberry Pi IP:
+
+```bash
+hostname -I
+```
+
+Check MAVLink router:
+
+```bash
+mla status
+```
+
+Detailed service information:
+
+```bash
+systemctl status mavlink-router
+```
+
+Live router log:
+
+```bash
+sudo journalctl -u mavlink-router -f
+```
+
+Restart router:
+
+```bash
+sudo systemctl restart mavlink-router
+```
+
+Check camera:
+
+```bash
+rpicam-hello --list-cameras
+```
+
+Take picture:
+
+```bash
+rpicam-still -o test.jpg
+```
+
+Activate Python environment:
+
+```bash
+source ~/roverenv/bin/activate
+```
+
+Edit AI program:
+
+```bash
+nano ~/camera_mavlink_test.py
+```
+
+Run AI:
+
+```bash
+python ~/camera_mavlink_test.py
+```
+
+---
+
+# 41. What the Current Camera AI Can and Cannot Do
+
+## It can:
+
+* capture live camera frames
+* search for a human-shaped target
+* display a detection box
+* print person detection status
+* communicate with Pixhawk through MAVLink
+* command HOLD
+* stop the rover
+* read Pixhawk telemetry
+
+## It cannot reliably:
+
+* understand every object in the scene
+* identify every tree
+* identify every wall
+* identify every chair
+* determine exact obstacle distance from a single normal camera
+* guarantee that every HOG detection is actually a person
+
+---
+
+# 42. Why General Obstacle Avoidance Is Separate
+
+Person detection and obstacle avoidance should be considered two different systems.
+
+## Camera AI
+
+Answers:
+
+```text
+"What kind of thing am I looking at?"
+```
+
+Example:
+
+```text
+person
+```
+
+## LiDAR
+
+Answers:
+
+```text
+"Is something physically blocking my path?"
+```
+
+The LiDAR does not need to know whether the object is:
+
+```text
+tree
+wall
+chair
+car
+person
+garbage can
+```
+
+It only needs to know:
+
+```text
+OBSTACLE AT X DISTANCE
+```
+
+---
+
+# 43. Planned LD06 Architecture
+
+The planned next stage uses the new LD06 360° LiDAR.
+
+The preferred architecture is:
+
+```text
+LD06
+  ↓
+Pixhawk
+  ↓
+ArduPilot proximity / obstacle avoidance
+```
+
+while keeping:
+
+```text
+Camera
+  ↓
+Raspberry Pi
+  ↓
+OpenCV / AI
+  ↓
+MAVLink
+  ↓
+Pixhawk
+```
+
+This creates two separate protection layers:
+
+```text
+LiDAR:
+anything physically in the way → obstacle response
+
+Camera:
+person detected → special human response
+```
+
+The LD06 setup is a separate stage and is **not included as a completed part of this guide yet**.
+
+---
+
+# 44. Future Upgrades
+
+Possible future upgrades include:
+
+* LD06 360° LiDAR obstacle avoidance
+* stricter HOG filtering
+* YOLO object detection
+* neural-network human detection
+* vehicle detection
+* animal detection
+* chair detection
+* traffic-sign detection
+* multiple camera support
+* person tracking
+* camera + LiDAR fusion
+* automatic waypoint pause/resume
+* event recording
+* snapshots when a person is detected
+* alerts over Wi-Fi
+* remote dashboard
+* automatic startup on Raspberry Pi boot
+
+---
+
+# 45. Raspberry Pi Zero 2 W Performance
+
+The Zero 2 W successfully proved the complete architecture:
+
+```text
+camera
++
+OpenCV
++
+HOG
++
+Python
++
+MAVLink
++
+Pixhawk communication
+```
+
+However, it is a small 512 MB board.
+
+Modern neural-network object detection will require more processing power for higher frame rates and better accuracy.
+
+The current Pi Zero remains extremely useful for:
+
+* prototype development
+* MAVLink communication
+* camera testing
+* basic computer vision
+* lightweight detection
+* rover control logic
+
+---
+
+# 46. Safety
+
+Autonomous vehicle software should always be tested carefully.
+
+For initial tests:
+
+* keep wheels off the ground
+* have the RC transmitter available
+* know how to disarm immediately
+* verify failsafes
+* test HOLD separately
+* test accessories separately
+* test AI detection separately
+* only combine systems after each component works
+* never assume computer vision is 100% reliable
+* do not use camera classification as the only collision-avoidance mechanism
+
+---
+
+# 47. Final Working Data Flow
+
+The completed working demonstration was:
+
+```text
+OV5647 CAMERA
+      │
+      ▼
+RASPBERRY PI ZERO 2 W
+      │
+      ▼
+PICAMERA2
+      │
+      ▼
+OPENCV
+      │
+      ▼
+HOG PERSON DETECTOR
+      │
+      ▼
+PERSON CONFIRMED
+      │
+      ▼
+PYMAVLINK
+      │
+      ▼
+MAVLINK-ROUTER
+      │
+      ▼
+GPIO UART
+      │
+      ▼
+PIXHAWK TELEM3
+      │
+      ▼
+ARDUROVER
+      │
+      ▼
+HOLD MODE
+      │
+      ▼
+ROVER STOPS
+```
+
+---
+
+# 48. Quick Start After Everything Is Installed
+
+For everyday use:
+
+```bash
+source ~/roverenv/bin/activate
+python ~/camera_mavlink_test.py
+```
+
+That launches the camera/person-detection system.
+
+---
+
+# Project
+
+**Atlas Rover**
+
+Built for **ForgeFlux Workshop**
+
+This project is intended as an educational robotics and autonomous-rover development project.
+
+## Current milestone
+
+**Raspberry Pi Zero 2 W + Pixhawk MAVLink integration with live camera-based human detection and automatic rover HOLD control.**
+
+## Next milestone
+
+**360° LiDAR obstacle avoidance + improved AI object detection.**
